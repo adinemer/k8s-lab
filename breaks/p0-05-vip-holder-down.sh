@@ -3,6 +3,8 @@
 # Runs on the host. Expected result: the kube-vip lease and the VIP move to another
 # control-plane node, and kubectl keeps working through api.lab.internal.
 # Undo: virsh start <node>, then wait until all 6 nodes are Ready.
+# incident-group: control-plane   (incident.sh picks at most one per group)
+
 set -euo pipefail
 
 VIRSH="virsh -c qemu:///system"

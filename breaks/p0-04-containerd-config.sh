@@ -4,6 +4,8 @@
 # Undo: ssh w1 "sudo sed -i '1d' /etc/containerd/config.toml && sudo systemctl restart containerd"
 #       (or: revert-all.sh clean)
 
+# incident-group: w1   (w2 takes w1's IP, so another w1 break can land on the wrong VM)
+
 set -euo pipefail
 
 # Put an invalid first line in config.toml, then restart containerd so it fails to start.

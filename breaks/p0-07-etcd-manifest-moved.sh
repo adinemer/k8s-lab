@@ -4,6 +4,8 @@
 # Undo: ssh cp3 "sudo mv /root/etcd.yaml /etc/kubernetes/manifests/etcd.yaml"
 #       (or: revert-all.sh clean)
 
+# incident-group: control-plane   (incident.sh picks at most one per group)
+
 set -euo pipefail
 
 # Move the manifest out of the directory the kubelet watches; the kubelet then stops etcd.

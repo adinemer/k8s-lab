@@ -3,6 +3,8 @@
 # Used by re-drills and, later, by incident.sh. Run from a clean snapshot.
 # Undo: sudo virsh snapshot-revert w2 <snapshot> --running   (w2 becomes unreachable by SSH)
 
+# incident-group: w1   (w2 takes w1's IP, so another w1 break can land on the wrong VM)
+
 set -euo pipefail
 
 # Rewrite w2's address, then apply it 3 seconds after this SSH session has closed,
