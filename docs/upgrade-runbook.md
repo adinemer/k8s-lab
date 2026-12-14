@@ -1,0 +1,217 @@
+# Upgrade runbook: kubeadm cluster (k8s-lab)
+
+Draft 14 Dec 2026 (P1-01). Sources: Version Skew Policy, Upgrading kubeadm clusters, Changing the Kubernetes package repository, Deprecated API Migration Guide. First used in P1-02, then corrected from what happened.
+
+Conventions:
+- Commands marked **[ThinkPad]** run in `~/Projects/k8s-lab` on the host. Commands marked **[node]** run on the node after `ssh <node>` (cp1, cp2, cp3, w1, w2, w3).
+- `V` is the target patch version. Set it once per upgrade in step 4.1 and use it everywhere below.
+
+## 1. Scope
+
+- Cluster: k8s-lab, 3 control planes (cp1, cp2, cp3; stacked etcd; kube-vip VIP 192.168.150.10 = api.lab.internal) and 3 workers (w1, w2, w3). Cilium CNI, kube-proxy present.
+- Current version: 1.35.10.
+- Path: 1.35 → 1.36 (P1-02), then 1.36 → 1.37 (P1-03). Each run goes to the latest patch of the target minor, read from the package list in step 4.1, not from memory.
+- One minor per run. Why:
+  - kubeadm supports only a one-minor jump.
+  - In HA, the API servers may differ by at most one minor while the upgrade is in progress, and the controller-manager and scheduler may be at most one minor older than the API server.
+  - Deprecated APIs are removed across releases, and objects must be migrated release by release.
+
+## 2. Version skew rules
+
+| Component | Allowed difference from the API server | Direction |
+|---|---|---|
+| kube-apiserver (HA) | newest and oldest instance at most 1 minor apart | — |
+| kube-controller-manager, kube-scheduler | up to 1 minor | older only, never newer |
+| kubelet | up to 3 minors | older only, never newer |
+| kube-proxy | up to 3 minors | older only, never newer |
+| kubectl | 1 minor | older or newer |
+
+Consequences:
+- Control planes go first. A kubelet may lag the API server but must never be ahead of it.
+- All three control planes must be on 1.36 before any of them goes to 1.37.
+- ThinkPad kubectl is v1.36: inside the skew for a 1.35, 1.36 or 1.37 cluster.
+
+## 3. Pre-flight
+
+Do all of this before touching a node. Stop if any check fails.
+
+1. **Cluster healthy** [ThinkPad]. The upgrade assumes a healthy starting point. kubeadm refuses if any node isn't Ready.
+   ```
+   ./lab-start.sh
+   kubectl get nodes -o wide            # 6 Ready, all v1.35.10
+   kubectl get --raw='/readyz?verbose'  # every check ok, through the VIP
+   kubectl -n drill get deploy web      # 3/3
+   ```
+2. **etcd members healthy** [ThinkPad]. All 3 must be healthy, because each control-plane upgrade restarts one member.
+   ```
+   kubectl -n kube-system exec etcd-cp1 -- etcdctl \
+     --endpoints=https://127.0.0.1:2379 \
+     --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+     --cert=/etc/kubernetes/pki/etcd/server.crt \
+     --key=/etc/kubernetes/pki/etcd/server.key \
+     endpoint health --cluster
+   ```
+3. **Removed-API scan** [ThinkPad]. Helm releases (Cilium, kube-prometheus-stack, metrics-server) and the repo manifests can use APIs the target removes. Anything flagged as removed in the target is fixed before the upgrade.
+   ```
+   pluto detect-files -d ~/Projects/k8s-lab -owide --target-versions k8s=v1.36.0
+   pluto detect-helm -A -owide --target-versions k8s=v1.36.0
+   pluto detect-api-resources -owide --target-versions k8s=v1.36.0
+   ```
+4. **Release notes**. Read the target minor's "Deprecations and removals" and "Urgent upgrade notes". For each change, decide whether it affects this cluster or its upgrade, and what you would check. Note the decisions in the P1-02/P1-03 Keep write-up.
+5. **Container runtime and cgroups** [node, all 6]. The target's kubelet needs a supported containerd, and the kubelet runs on cgroup v2 only (FailCgroupV1 defaults to true).
+   ```
+   containerd --version
+   stat -fc %T /sys/fs/cgroup           # must print cgroup2fs
+   ```
+   Compare the containerd version with the target release's container runtime requirements.
+6. **Cilium compatibility** [ThinkPad]. Cilium isn't upgraded by kubeadm.
+   ```
+   helm -n kube-system list
+   ```
+   Check the Cilium chart version against Cilium's Kubernetes compatibility table for the target minor. If it isn't supported, upgrade Cilium first, following Cilium's own upgrade guide.
+7. **Certificates** [cp1]. kubeadm renews its managed certificates during the upgrade by default. Pre-flight is only checking expiry: nothing must expire during the window, and the CA has years left.
+   ```
+   sudo kubeadm certs check-expiration
+   ```
+8. **Backups** [ThinkPad]. etcd snapshot (the recovery path if etcd breaks), then VM snapshots of all 6 nodes (the whole-lab undo).
+   ```
+   ssh cp1 sudo ./etcd-backup.sh        # adjust path to where etcd-backup.sh lives on cp1
+   ./snapshot-all.sh pre-P1-02          # pre-P1-03 for the 1.37 run
+   ```
+9. **Traffic** [ThinkPad, second terminal]. Start `./traffic.sh` and leave it running. It measures whether the app noticed the upgrade.
+
+## 4. Order
+
+Why this order: API server first, because everything else may lag it but never lead it. One node at a time, so etcd keeps quorum (2 of 3) and the VIP always has a live API server behind it. Workers last and one at a time, so the web PodDisruptionBudget (PDB) is never violated.
+
+### 4.1 Switch the package repository (every node, before its upgrade)
+
+pkgs.k8s.io has one repository per minor, so the 1.36 packages are invisible until the repo URL changes. [node]
+```
+cat /etc/apt/sources.list.d/kubernetes.list
+sudo sed -i 's#/v1.35/#/v1.36/#' /etc/apt/sources.list.d/kubernetes.list
+sudo apt update
+apt-cache madison kubeadm             # pick the newest 1.36 patch
+V=1.36.Z                              # replace Z with that patch number
+```
+`V` lives only in the current shell. Set it again on each node.
+
+### 4.2 First control plane: cp1
+
+1. **kubeadm** [cp1]. kubeadm must be at the target before it can upgrade anything else.
+   ```
+   sudo apt-mark unhold kubeadm && sudo apt-get install -y kubeadm="${V}-*" && sudo apt-mark hold kubeadm
+   kubeadm version
+   ```
+2. **Plan** [cp1]. Checks that the cluster can be upgraded, shows target versions and component-config changes. Read it, don't skim it.
+   ```
+   sudo kubeadm upgrade plan
+   ```
+3. **Apply** [cp1]. This is the only `apply` in the whole run. It checks health and skew, pulls images, upgrades the static pods (API server, controller-manager, scheduler, etcd) one by one, rolls back a component that fails to start, renews certificates and writes backups to `/etc/kubernetes/tmp`. CoreDNS and kube-proxy are **not** upgraded yet: since v1.28, kubeadm waits until every control plane is upgraded.
+   ```
+   sudo kubeadm upgrade apply "v${V}"
+   ```
+   Success line: `[upgrade/successful] SUCCESS! Your cluster was upgraded to "v1.36.Z".`
+4. **CNI** [ThinkPad]. Upgrade Cilium here only if pre-flight step 6 said it must. Cilium runs as a DaemonSet, so this is done once, not per node.
+5. **Drain** [ThinkPad]. Moves non-DaemonSet pods away before the kubelet restarts. Control planes are tainted NoSchedule, so this is mostly a cordon. `--delete-emptydir-data` is needed if a monitoring pod on the node uses emptyDir.
+   ```
+   kubectl drain cp1 --ignore-daemonsets --delete-emptydir-data
+   ```
+6. **kubelet and kubectl** [cp1]. The kubelet must not be newer than the API server, and now it may catch up.
+   ```
+   sudo apt-mark unhold kubelet kubectl && sudo apt-get install -y kubelet="${V}-*" kubectl="${V}-*" && sudo apt-mark hold kubelet kubectl
+   sudo systemctl daemon-reload
+   sudo systemctl restart kubelet
+   ```
+7. **Uncordon** [ThinkPad].
+   ```
+   kubectl uncordon cp1
+   ```
+8. **Verify the node** (section 5.1) before moving on.
+
+### 4.3 Other control planes: cp2, then cp3
+
+The same as cp1 (4.1, then 4.2 steps 1, 5, 6, 7, 8), with two differences:
+- No `upgrade plan` and no CNI step.
+- Run `upgrade node` instead of `upgrade apply`. It fetches the ClusterConfiguration from the cluster, renews certificates, upgrades this node's static pods and its kubelet configuration. On cp3 (the last control plane), it also upgrades CoreDNS and kube-proxy.
+  ```
+  sudo kubeadm upgrade node
+  ```
+
+Finish cp2 completely, including verification, before starting cp3. Starting both at once could take 2 of 3 etcd members down.
+
+### 4.4 Workers: w1, then w2, then w3
+
+One at a time. Wait for web to be 3/3 again before the next drain (section 7, PDB).
+
+1. Repo switch (4.1) [node].
+2. kubeadm [node]:
+   ```
+   sudo apt-mark unhold kubeadm && sudo apt-get install -y kubeadm="${V}-*" && sudo apt-mark hold kubeadm
+   ```
+3. Upgrade the kubelet configuration [node]. On a worker, `upgrade node` only fetches the ClusterConfiguration and updates the local kubelet config.
+   ```
+   sudo kubeadm upgrade node
+   ```
+4. Drain [ThinkPad]:
+   ```
+   kubectl drain w1 --ignore-daemonsets --delete-emptydir-data
+   ```
+5. kubelet and kubectl [node]: the same commands as 4.2 step 6.
+6. Uncordon [ThinkPad]:
+   ```
+   kubectl uncordon w1
+   ```
+7. Verify the node (5.1), then `kubectl -n drill get deploy web` shows 3/3 before the next worker.
+
+## 5. Verify
+
+### 5.1 After each node [ThinkPad]
+
+```
+kubectl get nodes -o wide                 # this node Ready, VERSION v1.36.Z
+kubectl get --raw='/readyz?verbose'       # all ok through the VIP
+kubectl -n kube-system get pods -o wide --field-selector spec.nodeName=cp1
+```
+- Control plane node: kube-apiserver, kube-controller-manager, kube-scheduler, etcd and kube-vip pods Running on it with no restart loop. The etcd health check from pre-flight step 2 shows 3 healthy members.
+- Any node: Cilium agent on it Running and Ready.
+
+### 5.2 After the whole run [ThinkPad]
+
+```
+kubectl get nodes -o wide                       # 6 Ready, all v1.36.Z
+kubectl version                                 # server v1.36.Z
+kubectl -n kube-system get ds kube-proxy -o wide
+kubectl -n kube-system get deploy coredns -o wide
+kubectl -n drill get deploy web                 # 3/3
+```
+- kube-proxy and CoreDNS images show the new versions (upgraded after cp3).
+- `traffic.sh`: zero failed requests, or each failure explained (P1-02's exit condition).
+- etcd health check: 3 healthy.
+- Then clean up: delete `/etc/kubernetes/tmp/kubeadm-backup-*` on cp1–cp3 (kubeadm leaves them), and take `./snapshot-all.sh clean`.
+
+## 6. Failure and recovery
+
+| Stage | What you'd see | Recovery |
+|---|---|---|
+| Repo switch | `madison` shows no 1.36 versions | Wrong URL in kubernetes.list; check the file against "Changing the Kubernetes package repository" |
+| `upgrade plan` / `apply` pre-checks | Refuses: node not Ready, unhealthy control plane, skew violation | Fix the reported condition first; nothing has changed yet |
+| `upgrade apply` / `upgrade node` | A component fails to start | kubeadm rolls it back by itself. If it stopped without rolling back (crash, shutdown), run the same command again: it is idempotent. `sudo kubeadm upgrade apply --force` re-runs it without changing the version |
+| Rollback itself failed | Static pod missing or broken; etcd won't start | Restore manifests from `/etc/kubernetes/tmp/kubeadm-backup-manifests-<date>-<time>` into `/etc/kubernetes/manifests`; etcd data from `kubeadm-backup-etcd-<date>-<time>` into `/var/lib/etcd` |
+| Drain | Hangs on "Cannot evict pod as it would violate the pod's disruption budget" | Another node is still draining or web isn't 3/3. Wait for the replacement pod to be Ready; never force past a PDB |
+| Drain | Refuses: pod with local storage (emptyDir) | Add `--delete-emptydir-data` |
+| kubelet restart | Node NotReady; `journalctl -xeu kubelet` errors | Read the journal: cgroup v1, config, or a runtime problem. Check `systemctl status kubelet` |
+| CoreDNS or kube-proxy | Still old after cp3 | `upgrade node` on cp3 didn't finish; run it again on cp3 |
+| Anything you can't reason about | — | Stop. `./revert-all.sh pre-P1-02` returns the whole lab to before the upgrade. Remember: VM clocks restart from the snapshot time after a revert, so event ages are unreliable |
+
+## 7. Lab notes
+
+- **kube-vip** is a static pod in `/etc/kubernetes/manifests` on cp1–cp3, but it isn't a kubeadm component: the upgrade doesn't change it. Check on cp1 which kubeconfig its manifest mounts (admin.conf or super-admin.conf), and that kube-vip is Running on each control plane after its upgrade.
+- **VIP holder**: before starting, note which node holds the VIP, and expect short API errors through the VIP while that node's API server restarts. Record what you see in P1-02.
+  ```
+  kubectl -n kube-system get lease plndr-cp-lock -o jsonpath='{.spec.holderIdentity}'
+  ```
+- **web PDB** (minAvailable 2, 3 replicas, workers only): one worker drain evicts one pod, which reschedules. Draining a second worker before that pod is Ready would block on the PDB. Hence one worker at a time, with web 3/3 between drains.
+- **Snapshots**: `pre-P1-02` / `pre-P1-03` before the first node; `clean` after verification. Take the etcd backup too: a VM revert undoes everything, while an etcd restore recovers the cluster state on its own.
+- **Lab scripts**: lab-start.sh and lab-shutdown.sh don't depend on the Kubernetes version. node-prep.sh installs the 1.35 repo and packages, so update it to the new minor after the run, or a rebuilt node (P1-08) comes up at the old version.
+- **ThinkPad kubectl** v1.36: fine for every step of both runs.
