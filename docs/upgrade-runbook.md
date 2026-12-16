@@ -75,7 +75,7 @@ Do all of this before touching a node. Stop if any check fails.
    ```
 8. **Backups** [ThinkPad]. etcd snapshot (the recovery path if etcd breaks), then VM snapshots of all 6 nodes (the whole-lab undo).
    ```
-   ssh cp1 sudo ./etcd-backup.sh        # adjust path to where etcd-backup.sh lives on cp1
+   ./etcd-backup.sh                     # runs on the host, saves to backups/
    ./snapshot-all.sh pre-P1-02          # pre-P1-03 for the 1.37 run
    ```
 9. **Traffic** [ThinkPad, second terminal]. Start `./traffic.sh` and leave it running. It measures whether the app noticed the upgrade.
@@ -202,7 +202,7 @@ kubectl -n drill get deploy web                 # 3/3
 | Drain | Refuses: pod with local storage (emptyDir) | Add `--delete-emptydir-data` |
 | kubelet restart | Node NotReady; `journalctl -xeu kubelet` errors | Read the journal: cgroup v1, config, or a runtime problem. Check `systemctl status kubelet` |
 | CoreDNS or kube-proxy | Still old after cp3 | `upgrade node` on cp3 didn't finish; run it again on cp3 |
-| Anything you can't reason about | — | Stop. `./revert-all.sh pre-P1-02` returns the whole lab to before the upgrade. Remember: VM clocks restart from the snapshot time after a revert, so event ages are unreliable |
+| Anything you can't reason about | — | Stop. `WAIT_SECONDS=900 ./revert-all.sh pre-P1-02` returns the whole lab to before the upgrade. Remember: VM clocks restart from the snapshot time after a revert, so event ages are unreliable |
 
 ## 7. Lab notes
 
@@ -213,5 +213,5 @@ kubectl -n drill get deploy web                 # 3/3
   ```
 - **web PDB** (minAvailable 2, 3 replicas, workers only): one worker drain evicts one pod, which reschedules. Draining a second worker before that pod is Ready would block on the PDB. Hence one worker at a time, with web 3/3 between drains.
 - **Snapshots**: `pre-P1-02` / `pre-P1-03` before the first node; `clean` after verification. Take the etcd backup too: a VM revert undoes everything, while an etcd restore recovers the cluster state on its own.
-- **Lab scripts**: lab-start.sh and lab-shutdown.sh don't depend on the Kubernetes version. node-prep.sh installs the 1.35 repo and packages, so update it to the new minor after the run, or a rebuilt node (P1-08) comes up at the old version.
+- **Lab scripts**: lab-start.sh and lab-shutdown.sh don't depend on the Kubernetes version. node-prep.sh (K8S_MINOR), kubeadm-config.yaml (kubernetesVersion) and lab.yaml (kubernetes) all pin 1.35, so update all three to the new minor after the run, or a rebuilt node (P1-08) comes up at the old version.
 - **ThinkPad kubectl** v1.36: fine for every step of both runs.
