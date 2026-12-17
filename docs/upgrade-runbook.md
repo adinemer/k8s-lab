@@ -54,7 +54,7 @@ Do all of this before touching a node. Stop if any check fails.
 3. **Removed-API scan** [ThinkPad]. Helm releases (Cilium, kube-prometheus-stack, metrics-server) and the repo manifests can use APIs the target removes. Anything flagged as removed in the target is fixed before the upgrade.
    ```
    pluto detect-files -d ~/Projects/k8s-lab -owide --target-versions k8s=v1.36.0
-   pluto detect-helm -A -owide --target-versions k8s=v1.36.0
+   pluto detect-helm -owide --target-versions k8s=v1.36.0
    pluto detect-api-resources -owide --target-versions k8s=v1.36.0
    ```
 4. **Release notes**. Read the target minor's "Deprecations and removals" and "Urgent upgrade notes". For each change, decide whether it affects this cluster or its upgrade, and what you would check. Note the decisions in the P1-02/P1-03 Keep write-up.
