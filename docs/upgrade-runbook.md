@@ -1,6 +1,6 @@
 # Upgrade runbook: kubeadm cluster (k8s-lab)
 
-Draft 14 Dec 2026 (P1-01). Sources: Version Skew Policy, Upgrading kubeadm clusters, Changing the Kubernetes package repository, Deprecated API Migration Guide. First used in P1-02, then corrected from what happened.
+Draft 14 Dec 2026 (P1-01). Sources: Version Skew Policy, Upgrading kubeadm clusters, Changing the Kubernetes package repository, Deprecated API Migration Guide. First used in P1-02 (17-20 Dec 2026, 1.35.10 to 1.36.8), then corrected from what happened. The 1.35/1.36 values in sections 3-5 are from that run; update them for P1-03.
 
 Conventions:
 - Commands marked **[ThinkPad]** run in `~/Projects/k8s-lab` on the host. Commands marked **[node]** run on the node after `ssh <node>` (cp1, cp2, cp3, w1, w2, w3).
@@ -9,8 +9,8 @@ Conventions:
 ## 1. Scope
 
 - Cluster: k8s-lab, 3 control planes (cp1, cp2, cp3; stacked etcd; kube-vip VIP 192.168.150.10 = api.lab.internal) and 3 workers (w1, w2, w3). Cilium CNI, kube-proxy present.
-- Current version: 1.35.10.
-- Path: 1.35 → 1.36 (P1-02), then 1.36 → 1.37 (P1-03). Each run goes to the latest patch of the target minor, read from the package list in step 4.1, not from memory.
+- Current version: 1.36.8 (since 20 Dec 2026; 1.35.10 before P1-02).
+- Path: 1.35 → 1.36 (P1-02, upgrade done 20 Dec 2026), then 1.36 → 1.37 (P1-03). Each run goes to the latest patch of the target minor, read from the package list in step 4.1, not from memory.
 - One minor per run. Why:
   - kubeadm supports only a one-minor jump.
   - In HA, the API servers may differ by at most one minor while the upgrade is in progress, and the controller-manager and scheduler may be at most one minor older than the API server.
@@ -29,7 +29,7 @@ Conventions:
 Consequences:
 - Control planes go first. A kubelet may lag the API server but must never be ahead of it.
 - All three control planes must be on 1.36 before any of them goes to 1.37.
-- ThinkPad kubectl is v1.36: inside the skew for a 1.35, 1.36 or 1.37 cluster.
+- ThinkPad kubectl must be within one minor of the API server before, during and after the run. v1.36 is inside the skew for a 1.35, 1.36 or 1.37 cluster. P1-02 ran with v1.35.12, which is too old for 1.37, so check it in pre-flight step 1.
 
 ## 3. Pre-flight
 
@@ -38,6 +38,7 @@ Do all of this before touching a node. Stop if any check fails.
 1. **Cluster healthy** [ThinkPad]. The upgrade assumes a healthy starting point. kubeadm refuses if any node isn't Ready.
    ```
    ./lab-start.sh
+   kubectl version                      # client within 1 minor of the current and the target server version
    kubectl get nodes -o wide            # 6 Ready, all v1.35.10
    kubectl get --raw='/readyz?verbose'  # every check ok, through the VIP
    kubectl -n drill get deploy web      # 3/3
@@ -68,7 +69,7 @@ Do all of this before touching a node. Stop if any check fails.
    ```
    helm -n kube-system list
    ```
-   Check the Cilium chart version against Cilium's Kubernetes compatibility table for the target minor. If it isn't supported, upgrade Cilium first, following Cilium's own upgrade guide.
+   Check the Cilium chart version against Cilium's Kubernetes compatibility table for the target minor. If it isn't supported, upgrade Cilium first, following Cilium's own upgrade guide. Checked 17 Dec 2026: Cilium 1.20.4 lists 1.36 but not 1.37, so Cilium must be upgraded before P1-03.
 7. **Certificates** [cp1]. kubeadm renews its managed certificates during the upgrade by default. Pre-flight is only checking expiry: nothing must expire during the window, and the CA has years left.
    ```
    sudo kubeadm certs check-expiration
@@ -157,6 +158,7 @@ One at a time. Wait for web to be 3/3 again before the next drain (section 7, PD
    ```
    kubectl drain w1 --ignore-daemonsets --delete-emptydir-data
    ```
+   If the worker holds two web pods, the second eviction is refused with "Cannot evict pod as it would violate the pod's disruption budget" and retried every 5 seconds until the replacement pod is Ready. This is normal: on w3 it was refused three times, then accepted.
 5. kubelet and kubectl [node]: the same commands as 4.2 step 6.
 6. Uncordon [ThinkPad]:
    ```
@@ -188,7 +190,13 @@ kubectl -n drill get deploy web                 # 3/3
 - kube-proxy and CoreDNS images show the new versions (upgraded after cp3).
 - `traffic.sh`: zero failed requests, or each failure explained (P1-02's exit condition).
 - etcd health check: 3 healthy.
-- Then clean up: delete `/etc/kubernetes/tmp/kubeadm-backup-*` on cp1–cp3 (kubeadm leaves them), and take `./snapshot-all.sh clean`.
+- Then clean up. Delete the backups kubeadm leaves on the control planes, then take the snapshot:
+  ```
+  for n in cp1 cp2 cp3; do
+    ssh "$n" "sudo find /etc/kubernetes/tmp -mindepth 1 -maxdepth 1 -name 'kubeadm-backup-*' -exec rm -rf {} +"
+  done
+  ./snapshot-all.sh clean
+  ```
 
 ## 6. Failure and recovery
 
@@ -207,11 +215,12 @@ kubectl -n drill get deploy web                 # 3/3
 ## 7. Lab notes
 
 - **kube-vip** is a static pod in `/etc/kubernetes/manifests` on cp1–cp3, but it isn't a kubeadm component: the upgrade doesn't change it. Check on cp1 which kubeconfig its manifest mounts (admin.conf or super-admin.conf), and that kube-vip is Running on each control plane after its upgrade.
-- **VIP holder**: before starting, note which node holds the VIP, and expect short API errors through the VIP while that node's API server restarts. Record what you see in P1-02.
+- **VIP holder**: before starting, note which node holds the VIP, and expect about 15-20 seconds of API timeouts through the VIP while that node is upgraded. Seen in P1-02: timeouts on cp1 and cp3, each holding the VIP at the time, and none on cp2, which wasn't. The VIP moved to another control plane both times. Why it takes about 20 seconds is not established.
   ```
   kubectl -n kube-system get lease plndr-cp-lock -o jsonpath='{.spec.holderIdentity}'
   ```
-- **web PDB** (minAvailable 2, 3 replicas, workers only): one worker drain evicts one pod, which reschedules. Draining a second worker before that pod is Ready would block on the PDB. Hence one worker at a time, with web 3/3 between drains.
+- **App traffic during the run**: traffic.sh had 0 failed requests on every node in P1-02, including while w1, the node it targets, was drained. kube-proxy is a DaemonSet pod, so it stays on a drained node and forwards NodePort traffic to web pods on other workers.
+- **web PDB** (minAvailable 2, 3 replicas, workers only): a drain evicts the worker's web pods one at a time, each waiting until the previous replacement is Ready. Draining a second worker before then would block on the PDB. Hence one worker at a time, with web 3/3 between drains.
 - **Snapshots**: `pre-P1-02` / `pre-P1-03` before the first node; `clean` after verification. Take the etcd backup too: a VM revert undoes everything, while an etcd restore recovers the cluster state on its own.
 - **Lab scripts**: lab-start.sh and lab-shutdown.sh don't depend on the Kubernetes version. node-prep.sh (K8S_MINOR), kubeadm-config.yaml (kubernetesVersion) and lab.yaml (kubernetes) all pin 1.35, so update all three to the new minor after the run, or a rebuilt node (P1-08) comes up at the old version.
-- **ThinkPad kubectl** v1.36: fine for every step of both runs.
+- **ThinkPad kubectl**: upgraded from v1.35.12 to v1.36.8 on 20 Dec 2026, which is fine for P1-03.
