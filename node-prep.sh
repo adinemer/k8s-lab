@@ -12,11 +12,11 @@
 #   2. kernel modules overlay + br_netfilter (now and after reboot)
 #   3. sysctls for bridged traffic and IP forwarding
 #   4. containerd 2.x, systemd cgroups, crictl pointed at it
-#   5. kubeadm / kubelet / kubectl / cri-tools from the v1.35 repo, held
+#   5. kubeadm / kubelet / kubectl / cri-tools from the v1.36 repo, held
 
 set -euo pipefail
 
-K8S_MINOR="${K8S_MINOR:-1.35}"   # N-2, from lab.yaml
+K8S_MINOR="${K8S_MINOR:-1.36}"   # N-1, from lab.yaml
 
 log()  { echo "[node-prep] $*"; }
 fail() { echo "[node-prep] ERROR: $*" >&2; exit 1; }
