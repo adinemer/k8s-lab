@@ -58,6 +58,11 @@ Do all of this before touching a node. Stop if any check fails.
    pluto detect-helm -owide --target-versions k8s=v1.36.0
    pluto detect-api-resources -owide --target-versions k8s=v1.36.0
    ```
+   `kubeadm upgrade plan` does not check workload manifests, so this scan is the only check that finds an old API in the repo.
+   Then look for budgets that will block a drain. `ALLOWED DISRUPTIONS` 0 while the app is healthy means its node will not drain:
+   ```
+   kubectl get pdb -A
+   ```
 4. **Release notes**. Read the target minor's "Deprecations and removals" and "Urgent upgrade notes". For each change, decide whether it affects this cluster or its upgrade, and what you would check. Note the decisions in the P1-02/P1-03 Keep write-up.
 5. **Container runtime and cgroups** [node, all 6]. The target's kubelet needs a supported containerd, and the kubelet runs on cgroup v2 only (FailCgroupV1 defaults to true).
    ```
@@ -69,7 +74,7 @@ Do all of this before touching a node. Stop if any check fails.
    ```
    helm -n kube-system list
    ```
-   Check the Cilium chart version against Cilium's Kubernetes compatibility table for the target minor. If it isn't supported, upgrade Cilium first, following Cilium's own upgrade guide. Checked 17 Dec 2026: Cilium 1.20.4 lists 1.36 but not 1.37, so Cilium must be upgraded before P1-03.
+   Check the Cilium chart version against Cilium's Kubernetes compatibility table for the target minor. If it isn't supported, upgrade Cilium first, following Cilium's own upgrade guide. Checked 22 Dec 2026: no stable Cilium lists 1.37 (1.20.6 stops at 1.36), and unlisted means untested, not incompatible. Decision for P1-03: read the 1.37 changelog for CNI changes, found none that matter here, stay on 1.20.4 with pre-P1-03 as the way back.
 7. **Certificates** [cp1]. kubeadm renews its managed certificates during the upgrade by default. Pre-flight is only checking expiry: nothing must expire during the window, and the CA has years left.
    ```
    sudo kubeadm certs check-expiration
