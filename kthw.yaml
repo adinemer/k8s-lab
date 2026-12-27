@@ -1,0 +1,14 @@
+lab: kthw
+os: debian-12 (cloud image)
+image: /var/lib/libvirt/images/debian-12-generic-amd64.qcow2
+network:
+  name: k8s-lab
+  bridge: virbr-k8s
+  cidr: 192.168.150.0/24
+  gateway: 192.168.150.1
+  domain: lab.internal
+nodes:
+  - { name: jumpbox, ip: 192.168.150.31, vcpu: 1, ram_gib: 1, disk_gib: 10 }
+  - { name: server,  ip: 192.168.150.32, vcpu: 2, ram_gib: 2, disk_gib: 20 }
+  - { name: node-0,  ip: 192.168.150.33, vcpu: 1, ram_gib: 2, disk_gib: 20 }
+  - { name: node-1,  ip: 192.168.150.34, vcpu: 1, ram_gib: 2, disk_gib: 20 }
